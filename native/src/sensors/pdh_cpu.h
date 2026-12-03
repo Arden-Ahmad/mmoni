@@ -21,6 +21,7 @@ public:
 
     bool init();
     void close();
+    void reset();
     PdhCpuSample sample();
 
 private:

@@ -19,7 +19,15 @@ void NvidiaGpuProvider::reset_backoff() noexcept {
     nvapi_last_attempt_ms_ = 0;
 }
 
+void NvidiaGpuProvider::invalidate_handles() noexcept {
+    cached_nvml_gpu_id_.clear();
+    cached_nvml_dev_ = nullptr;
+    cached_nvapi_gpu_id_.clear();
+    cached_nvapi_handle_ = nullptr;
+}
+
 void NvidiaGpuProvider::shutdown() {
+    invalidate_handles();
     if (nvml_ready_ && nvmlShutdown_) {
         nvmlShutdown_();
     }
@@ -131,43 +139,49 @@ bool NvidiaGpuProvider::ensure_nvapi() {
 std::optional<ProcessorReading> NvidiaGpuProvider::read_nvml(const GpuDevice& gpu) {
     if (!ensure_nvml()) return std::nullopt;
 
-    unsigned int count = 0;
-    if (nvmlGetCount_(&count) != vendor::NVML_SUCCESS || count == 0) {
-        return std::nullopt;
-    }
-
     vendor::nvmlDevice_t chosen = nullptr;
-    vendor::nvmlDevice_t model_match = nullptr;
-    int model_matches = 0;
+    if (cached_nvml_dev_ && cached_nvml_gpu_id_ == gpu.id) {
+        chosen = cached_nvml_dev_;
+    } else {
+        unsigned int count = 0;
+        if (nvmlGetCount_(&count) != vendor::NVML_SUCCESS || count == 0) {
+            return std::nullopt;
+        }
 
-    for (unsigned int i = 0; i < count; ++i) {
-        vendor::nvmlDevice_t dev = nullptr;
-        if (nvmlGetHandle_(i, &dev) != vendor::NVML_SUCCESS || !dev) continue;
+        vendor::nvmlDevice_t model_match = nullptr;
+        int model_matches = 0;
 
-        if (nvmlGetPciInfo_) {
-            vendor::nvmlPciInfo_t pci{};
-            if (nvmlGetPciInfo_(dev, &pci) == vendor::NVML_SUCCESS) {
-                // Exact 1:1 PCI BDF match (handles dual identical cards cleanly).
-                if (gpu.pci_bus >= 0 && static_cast<int>(pci.bus) == gpu.pci_bus &&
-                    (gpu.pci_dev < 0 || static_cast<int>(pci.device) == gpu.pci_dev)) {
-                    chosen = dev;
-                    break;
-                }
-                const uint32_t dev_id = (pci.pciDeviceId >> 16) & 0xFFFFu;
-                if (gpu.device_id != 0 && dev_id == (gpu.device_id & 0xFFFFu)) {
-                    model_match = dev;
-                    ++model_matches;
+        for (unsigned int i = 0; i < count; ++i) {
+            vendor::nvmlDevice_t dev = nullptr;
+            if (nvmlGetHandle_(i, &dev) != vendor::NVML_SUCCESS || !dev) continue;
+
+            if (nvmlGetPciInfo_) {
+                vendor::nvmlPciInfo_t pci{};
+                if (nvmlGetPciInfo_(dev, &pci) == vendor::NVML_SUCCESS) {
+                    if (gpu.pci_bus >= 0 && static_cast<int>(pci.bus) == gpu.pci_bus &&
+                        (gpu.pci_dev < 0 || static_cast<int>(pci.device) == gpu.pci_dev)) {
+                        chosen = dev;
+                        break;
+                    }
+                    const uint32_t dev_id = (pci.pciDeviceId >> 16) & 0xFFFFu;
+                    if (gpu.device_id != 0 && dev_id == (gpu.device_id & 0xFFFFu)) {
+                        model_match = dev;
+                        ++model_matches;
+                    }
                 }
             }
         }
-    }
 
-    // Only accept model-only match when unambiguous (never guess GPU 0 on multi-card systems).
-    if (!chosen) {
-        if (model_matches == 1) {
-            chosen = model_match;
-        } else if (count == 1 && gpu.pci_bus < 0) {
-            nvmlGetHandle_(0, &chosen);
+        if (!chosen) {
+            if (model_matches == 1) {
+                chosen = model_match;
+            } else if (count == 1 && gpu.pci_bus < 0) {
+                nvmlGetHandle_(0, &chosen);
+            }
+        }
+        if (chosen) {
+            cached_nvml_gpu_id_ = gpu.id;
+            cached_nvml_dev_ = chosen;
         }
     }
     if (!chosen) return std::nullopt;
@@ -205,47 +219,59 @@ std::optional<ProcessorReading> NvidiaGpuProvider::read_nvml(const GpuDevice& gp
         }
     }
 
-    if (!r.has_any_metric()) return std::nullopt;
+    if (!r.has_any_metric()) {
+        cached_nvml_gpu_id_.clear();
+        cached_nvml_dev_ = nullptr;
+        return std::nullopt;
+    }
     return r;
 }
 
 std::optional<ProcessorReading> NvidiaGpuProvider::read_nvapi(const GpuDevice& gpu) {
     if (!ensure_nvapi()) return std::nullopt;
 
-    vendor::NvPhysicalGpuHandle handles[64]{};
-    uint32_t count = 0;
-    if (nvapiEnum_(handles, &count) != vendor::NVAPI_OK || count == 0) {
-        return std::nullopt;
-    }
-
     vendor::NvPhysicalGpuHandle chosen = nullptr;
-    vendor::NvPhysicalGpuHandle name_match = nullptr;
-    int name_matches = 0;
+    if (cached_nvapi_handle_ && cached_nvapi_gpu_id_ == gpu.id) {
+        chosen = cached_nvapi_handle_;
+    } else {
+        vendor::NvPhysicalGpuHandle handles[64]{};
+        uint32_t count = 0;
+        if (nvapiEnum_(handles, &count) != vendor::NVAPI_OK || count == 0) {
+            return std::nullopt;
+        }
 
-    for (uint32_t i = 0; i < count; ++i) {
-        if (gpu.pci_bus >= 0 && nvapiBusId_) {
-            uint32_t bus = 0;
-            uint32_t slot = 0;
-            if (nvapiBusId_(handles[i], &bus) == vendor::NVAPI_OK && static_cast<int>(bus) == gpu.pci_bus) {
-                if (gpu.pci_dev < 0 || !nvapiBusSlotId_ ||
-                    (nvapiBusSlotId_(handles[i], &slot) == vendor::NVAPI_OK && static_cast<int>(slot) == gpu.pci_dev)) {
-                    chosen = handles[i];
-                    break;
+        vendor::NvPhysicalGpuHandle name_match = nullptr;
+        int name_matches = 0;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            if (gpu.pci_bus >= 0 && nvapiBusId_) {
+                uint32_t bus = 0;
+                uint32_t slot = 0;
+                if (nvapiBusId_(handles[i], &bus) == vendor::NVAPI_OK && static_cast<int>(bus) == gpu.pci_bus) {
+                    if (gpu.pci_dev < 0 || !nvapiBusSlotId_ ||
+                        (nvapiBusSlotId_(handles[i], &slot) == vendor::NVAPI_OK && static_cast<int>(slot) == gpu.pci_dev)) {
+                        chosen = handles[i];
+                        break;
+                    }
+                }
+            }
+            if (!gpu.name.empty() && nvapiName_) {
+                char name[64]{};
+                if (nvapiName_(handles[i], name) == vendor::NVAPI_OK && gpu.name.find(name) != std::string::npos) {
+                    name_match = handles[i];
+                    ++name_matches;
                 }
             }
         }
-        if (!gpu.name.empty() && nvapiName_) {
-            char name[64]{};
-            if (nvapiName_(handles[i], name) == vendor::NVAPI_OK && gpu.name.find(name) != std::string::npos) {
-                name_match = handles[i];
-                ++name_matches;
-            }
-        }
-    }
 
-    if (!chosen) {
-        if (name_matches == 1) chosen = name_match;
-        else if (count == 1 && gpu.pci_bus < 0) chosen = handles[0];
+        if (!chosen) {
+            if (name_matches == 1) chosen = name_match;
+            else if (count == 1 && gpu.pci_bus < 0) chosen = handles[0];
+        }
+        if (chosen) {
+            cached_nvapi_gpu_id_ = gpu.id;
+            cached_nvapi_handle_ = chosen;
+        }
     }
     if (!chosen) return std::nullopt;
 
@@ -273,7 +299,11 @@ std::optional<ProcessorReading> NvidiaGpuProvider::read_nvapi(const GpuDevice& g
         }
     }
 
-    if (!r.has_any_metric()) return std::nullopt;
+    if (!r.has_any_metric()) {
+        cached_nvapi_gpu_id_.clear();
+        cached_nvapi_handle_ = nullptr;
+        return std::nullopt;
+    }
     return r;
 }
 

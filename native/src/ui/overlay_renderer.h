@@ -69,6 +69,8 @@ struct OverlayRenderState {
     bool pinned = false;
     bool hovered_chrome = false;
     bool live_heartbeat_bright = true;
+    bool has_native_backdrop = true;
+    bool software_target = false;
     HitRegion hovered_region = HitRegion::None;
     HitRegion pressed_region = HitRegion::None;
 
@@ -91,7 +93,9 @@ public:
     OverlayRenderer() = default;
 
     bool init(D2DContext* ctx);
-    void render(ID2D1DeviceContext* dc, const OverlayRenderState& st, DashboardLayout& out_layout) const;
+    void reset_gpu_resources() noexcept;
+    void reset_software_resources() noexcept;
+    bool render(ID2D1RenderTarget* rt, const OverlayRenderState& st, DashboardLayout& out_layout) const;
 
     static DashboardLayout compute_dashboard_layout(const D2D1_RECT_F& chrome_rect, bool has_banner) noexcept;
     static std::wstring compute_warning_text(const SensorSnapshot* snapshot, bool elevated);
@@ -102,34 +106,37 @@ private:
         float heat; // 0.0 = cool, 0.5 = warm, 1.0 = hot
     };
 
-    void draw_shadow(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, bool is_glass, IslandState state) const;
-    void draw_acrylic_grain(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float opacity) const;
-    void draw_curved_double_rim(ID2D1DeviceContext* dc, const OverlayRenderState& st, VisualTheme theme) const;
+    void draw_shadow(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* solid, const D2D1_RECT_F& rect, float radius, bool is_glass, IslandState state) const;
+    void draw_acrylic_grain(ID2D1RenderTarget* rt, bool software_target, const D2D1_RECT_F& rect, float opacity) const;
+    void draw_curved_double_rim(ID2D1RenderTarget* rt, const OverlayRenderState& st, VisualTheme theme) const;
     void draw_glass_border(
-        ID2D1DeviceContext* dc,
+        ID2D1RenderTarget* rt,
+        ID2D1SolidColorBrush* solid,
         const OverlayRenderState& st,
         VisualTheme theme,
         const ThermalAccent& cpu_accent,
         const ThermalAccent& gpu_accent) const;
     void draw_retracted_bar(
-        ID2D1DeviceContext* dc,
+        ID2D1RenderTarget* rt,
         const OverlayRenderState& st,
         const ThermalAccent& cpu_accent,
         const ThermalAccent& gpu_accent,
         float opacity) const;
-    void draw_minimal(ID2D1DeviceContext* dc, const OverlayRenderState& st) const;
-    void draw_peek(ID2D1DeviceContext* dc, const OverlayRenderState& st) const;
-    void draw_dashboard(ID2D1DeviceContext* dc, const OverlayRenderState& st, const DashboardLayout& lay) const;
-    void draw_throttle_badge(ID2D1DeviceContext* dc, float x, float y, uint32_t flags) const;
+    void draw_minimal(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* solid, const OverlayRenderState& st) const;
+    void draw_peek(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* solid, const OverlayRenderState& st) const;
+    void draw_dashboard(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* solid, const OverlayRenderState& st, const DashboardLayout& lay) const;
+    void draw_throttle_badge(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* solid, float x, float y, uint32_t flags) const;
     void draw_card(
-        ID2D1DeviceContext* dc,
+        ID2D1RenderTarget* rt,
+        ID2D1SolidColorBrush* solid,
         const OverlayRenderState& st,
         const D2D1_RECT_F& card_rect,
         const D2D1_RECT_F& chart_rect,
         bool is_gpu) const;
 
     void draw_text(
-        ID2D1DeviceContext* dc,
+        ID2D1RenderTarget* rt,
+        ID2D1SolidColorBrush* solid,
         const std::wstring& text,
         IDWriteTextFormat* fmt,
         const D2D1_RECT_F& rect,
@@ -143,8 +150,14 @@ private:
     std::wstring format_secondary(const std::optional<ProcessorReading>& r, CollapsedDisplayMode mode) const;
 
     D2DContext* ctx_ = nullptr;
-    mutable Microsoft::WRL::ComPtr<ID2D1Bitmap> noise_bitmap_;
-    mutable Microsoft::WRL::ComPtr<ID2D1BitmapBrush> noise_brush_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_cap_stroke_;
+
+    // Device-dependent grain textures isolated by target kind (GPU vs software WIC).
+    mutable Microsoft::WRL::ComPtr<ID2D1Bitmap> gpu_noise_bitmap_;
+    mutable Microsoft::WRL::ComPtr<ID2D1BitmapBrush> gpu_noise_brush_;
+    mutable Microsoft::WRL::ComPtr<ID2D1Bitmap> sw_noise_bitmap_;
+    mutable Microsoft::WRL::ComPtr<ID2D1BitmapBrush> sw_noise_brush_;
+    mutable ID2D1RenderTarget* sw_noise_owner_ = nullptr;
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_caption_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_pill_temp_;

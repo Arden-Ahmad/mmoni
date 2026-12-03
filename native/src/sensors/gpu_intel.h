@@ -33,10 +33,14 @@ private:
         int pci_bus = -1;
         int pci_dev = -1;
         std::string name;
-        bool has_prev = false;
-        double prev_ts = 0.0;
+        bool has_prev_energy = false;
+        double prev_energy_ts = 0.0;
         double prev_energy = 0.0;
+        bool has_prev_activity = false;
+        bool prev_activity_is_global = false;
+        double prev_activity_ts = 0.0;
         double prev_activity = 0.0;
+        int consecutive_failures = 0;
     };
 
     bool ensure_init();

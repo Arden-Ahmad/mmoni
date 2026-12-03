@@ -50,7 +50,32 @@ void trace_curve(ID2D1GeometrySink* sink, const std::vector<D2D1_POINT_2F>& pts,
     }
 }
 
+bool same_rect(const D2D1_RECT_F& a, const D2D1_RECT_F& b) noexcept {
+    return std::fabs(a.left - b.left) < 0.05f &&
+           std::fabs(a.top - b.top) < 0.05f &&
+           std::fabs(a.right - b.right) < 0.05f &&
+           std::fabs(a.bottom - b.bottom) < 0.05f;
+}
+
 } // namespace
+
+void HistoryChart::compute_scale(float& y_min, float& y_max) const noexcept {
+    float min_span = 300.0f;
+    switch (metric_) {
+        case Metric::Temperature: min_span = 8.0f; break;
+        case Metric::Power: min_span = 8.0f; break;
+        case Metric::Load: min_span = 15.0f; break;
+        case Metric::Clock: min_span = 300.0f; break;
+    }
+
+    const float span = std::max(data_max_ - data_min_, min_span);
+    y_min = std::max(metric_ == Metric::Temperature ? 15.0f : 0.0f, data_min_ - span * 0.14f);
+    y_max = data_max_ + span * 0.14f;
+    if (metric_ == Metric::Load) {
+        y_max = std::min(100.0f, std::max(y_max, y_min + min_span));
+    }
+    if (y_max <= y_min) y_max = y_min + min_span;
+}
 
 ChartStats HistoryChart::update(
     const RingBuffer& history,
@@ -83,8 +108,6 @@ ChartStats HistoryChart::update(
     const uint64_t window_ms = static_cast<uint64_t>(window_seconds_) * 1000ULL;
     const uint64_t bucket_ms = static_cast<uint64_t>(bucket_seconds_) * 1000ULL;
 
-    // Bin every sample strictly by real monotonic age (now_ms - sample.timestamp_ms) so pauses
-    // leave honest timeline gaps and hover scrub ages are wall-clock accurate.
     for (int i = 0; i < raw_count; ++i) {
         const auto& sample = raw_buffer_[i];
         if (!sample.reading.has_value() || sample.reading->is_sleeping) continue;
@@ -119,6 +142,8 @@ ChartStats HistoryChart::update(
     latest_value_ = latest_v;
     data_min_ = min_v.value_or(0.0f);
     data_max_ = max_v.value_or(0.0f);
+    ++data_version_;
+    cache_valid_ = false;
 
     ChartStats stats{};
     stats.has_data = valid_count > 0;
@@ -126,6 +151,13 @@ ChartStats HistoryChart::update(
     stats.max = max_v;
     stats.avg = stats.has_data ? std::optional<float>(static_cast<float>(sum / valid_count)) : std::nullopt;
     stats.latest = latest_v;
+    if (stats.has_data) {
+        float y_min = 0.0f;
+        float y_max = 0.0f;
+        compute_scale(y_min, y_max);
+        stats.scale_min = y_min;
+        stats.scale_max = y_max;
+    }
     return stats;
 }
 
@@ -164,11 +196,51 @@ D2D1_COLOR_F HistoryChart::select_accent_color() const noexcept {
     return is_gpu_ ? kGpuBaseColor : kCpuBaseColor;
 }
 
-void HistoryChart::draw(ID2D1DeviceContext* dc, ID2D1Factory1* factory, const D2D1_RECT_F& bounds) const {
+void HistoryChart::ensure_geometry_cache(ID2D1Factory1* factory, const D2D1_RECT_F& bounds) const {
+    if (!factory) return;
+
+    if (cached_factory_ != factory) {
+        cached_factory_ = factory;
+        round_stroke_.Reset();
+        dash_stroke_.Reset();
+        cache_valid_ = false;
+    }
+
+    if (!round_stroke_) {
+        factory->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
+            nullptr, 0, &round_stroke_);
+    }
+    if (!dash_stroke_) {
+        const float dashes[] = {2.0f, 2.5f};
+        factory->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f),
+            dashes, 2, &dash_stroke_);
+    }
+
+    if (cache_valid_ &&
+        cached_version_ == data_version_ &&
+        cached_theme_ == theme_ &&
+        same_rect(cached_bounds_, bounds)) {
+        return;
+    }
+
+    cached_area_geoms_.clear();
+    cached_line_geoms_.clear();
+    cached_valid_.fill(false);
+    cached_latest_slot_ = -1;
+    cached_version_ = data_version_;
+    cached_theme_ = theme_;
+    cached_bounds_ = bounds;
+    cache_valid_ = true;
+
+    if (plot_count_ <= 0) return;
+
     const float full_w = bounds.right - bounds.left;
     const float full_h = bounds.bottom - bounds.top;
-    if (full_w <= 6.0f || full_h <= 6.0f) return;
-
     const bool is_glass = is_glass_theme(theme_);
     const float pad_x = 2.0f;
     const float pad_top = 8.0f;
@@ -177,76 +249,9 @@ void HistoryChart::draw(ID2D1DeviceContext* dc, ID2D1Factory1* factory, const D2
     const float height = std::max(4.0f, full_h - pad_top - pad_bottom);
     const float bottom_y = bounds.bottom - 1.0f;
 
-    // Horizontal reference grid lines
-    ComPtr<ID2D1SolidColorBrush> grid_brush;
-    dc->CreateSolidColorBrush(
-        make_rgb(255, 255, 255, is_glass ? (18.0f / 255.0f) : (24.0f / 255.0f)),
-        &grid_brush);
-
-    ComPtr<ID2D1StrokeStyle> dash_style;
-    if (!is_glass) {
-        const float dashes[] = {2.0f, 2.5f};
-        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f);
-        factory->CreateStrokeStyle(sp, dashes, 2, &dash_style);
-    }
-
-    if (grid_brush) {
-        const float y1 = bounds.top + pad_top + height * 0.20f;
-        const float y2 = bounds.top + pad_top + height * 0.65f;
-        dc->DrawLine({bounds.left + pad_x, y1}, {bounds.right - pad_x, y1}, grid_brush.Get(), 1.0f, dash_style.Get());
-        dc->DrawLine({bounds.left + pad_x, y2}, {bounds.right - pad_x, y2}, grid_brush.Get(), 1.0f, dash_style.Get());
-    }
-
-    if (plot_count_ <= 0) return;
-
-    float min_span = 300.0f;
-    switch (metric_) {
-        case Metric::Temperature: min_span = 8.0f; break;
-        case Metric::Power: min_span = 8.0f; break;
-        case Metric::Load: min_span = 15.0f; break;
-        case Metric::Clock: min_span = 300.0f; break;
-    }
-
-    const float span = std::max(data_max_ - data_min_, min_span);
-    const float y_min = std::max(metric_ == Metric::Temperature ? 15.0f : 0.0f, data_min_ - span * 0.14f);
-    float y_max = data_max_ + span * 0.14f;
-    if (metric_ == Metric::Load) {
-        y_max = std::min(100.0f, std::max(y_max, y_min + min_span));
-    }
-    if (y_max <= y_min) y_max = y_min + min_span;
-
-    std::array<D2D1_POINT_2F, kMaxRenderPoints> all_pts{};
-    std::array<bool, kMaxRenderPoints> valid{};
-    int latest_slot = -1;
-
-    const D2D1_COLOR_F accent = select_accent_color();
-
-    ComPtr<ID2D1SolidColorBrush> line_brush;
-    dc->CreateSolidColorBrush(accent, &line_brush);
-
-    const float top_alpha = is_glass ? (88.0f / 255.0f) : (46.0f / 255.0f);
-    D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, {accent.r, accent.g, accent.b, top_alpha}},
-        {1.0f, {accent.r, accent.g, accent.b, 0.0f}}
-    };
-    ComPtr<ID2D1GradientStopCollection> stop_col;
-    dc->CreateGradientStopCollection(stops, 2, &stop_col);
-
-    ComPtr<ID2D1LinearGradientBrush> fill_brush;
-    if (stop_col) {
-        dc->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({bounds.left, bounds.top}, {bounds.left, bounds.bottom}),
-            stop_col.Get(),
-            &fill_brush);
-    }
-
-    ComPtr<ID2D1StrokeStyle> round_stroke;
-    factory->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
-        nullptr, 0, &round_stroke);
+    float y_min = 0.0f;
+    float y_max = 1.0f;
+    compute_scale(y_min, y_max);
 
     std::vector<D2D1_POINT_2F> seg;
     seg.reserve(static_cast<size_t>(plot_count_));
@@ -256,32 +261,30 @@ void HistoryChart::draw(ID2D1DeviceContext* dc, ID2D1Factory1* factory, const D2
             seg.clear();
             return;
         }
-        if (fill_brush) {
-            ComPtr<ID2D1PathGeometry> area_geom;
-            if (SUCCEEDED(factory->CreatePathGeometry(&area_geom)) && area_geom) {
-                ComPtr<ID2D1GeometrySink> sink;
-                if (SUCCEEDED(area_geom->Open(&sink)) && sink) {
-                    sink->BeginFigure({seg.front().x, bottom_y}, D2D1_FIGURE_BEGIN_FILLED);
-                    sink->AddLine(seg.front());
-                    trace_curve(sink.Get(), seg, is_glass);
-                    sink->AddLine({seg.back().x, bottom_y});
-                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sink->Close();
-                    dc->FillGeometry(area_geom.Get(), fill_brush.Get());
-                }
+
+        ComPtr<ID2D1PathGeometry> area_geom;
+        if (SUCCEEDED(factory->CreatePathGeometry(&area_geom)) && area_geom) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(area_geom->Open(&sink)) && sink) {
+                sink->BeginFigure({seg.front().x, bottom_y}, D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(seg.front());
+                trace_curve(sink.Get(), seg, is_glass);
+                sink->AddLine({seg.back().x, bottom_y});
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                cached_area_geoms_.push_back(std::move(area_geom));
             }
         }
-        if (line_brush) {
-            ComPtr<ID2D1PathGeometry> line_geom;
-            if (SUCCEEDED(factory->CreatePathGeometry(&line_geom)) && line_geom) {
-                ComPtr<ID2D1GeometrySink> sink;
-                if (SUCCEEDED(line_geom->Open(&sink)) && sink) {
-                    sink->BeginFigure(seg.front(), D2D1_FIGURE_BEGIN_HOLLOW);
-                    trace_curve(sink.Get(), seg, is_glass);
-                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink->Close();
-                    dc->DrawGeometry(line_geom.Get(), line_brush.Get(), is_glass ? 1.85f : 1.45f, round_stroke.Get());
-                }
+
+        ComPtr<ID2D1PathGeometry> line_geom;
+        if (SUCCEEDED(factory->CreatePathGeometry(&line_geom)) && line_geom) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(line_geom->Open(&sink)) && sink) {
+                sink->BeginFigure(seg.front(), D2D1_FIGURE_BEGIN_HOLLOW);
+                trace_curve(sink.Get(), seg, is_glass);
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                cached_line_geoms_.push_back(std::move(line_geom));
             }
         }
         seg.clear();
@@ -294,64 +297,106 @@ void HistoryChart::draw(ID2D1DeviceContext* dc, ID2D1Factory1* factory, const D2
                 : (bounds.right - pad_x);
             const float frac = std::clamp((*plot_values_[i] - y_min) / (y_max - y_min), 0.0f, 1.0f);
             const D2D1_POINT_2F pt{x, bounds.top + pad_top + height * (1.0f - frac)};
-            all_pts[i] = pt;
-            valid[i] = true;
-            latest_slot = i;
+            cached_pts_[i] = pt;
+            cached_valid_[i] = true;
+            cached_latest_slot_ = i;
             seg.push_back(pt);
         } else {
             flush_segment();
         }
     }
+}
+
+void HistoryChart::draw(ID2D1RenderTarget* rt, ID2D1Factory1* factory, const D2D1_RECT_F& bounds) const {
+    if (!rt || !factory) return;
+    const float full_w = bounds.right - bounds.left;
+    const float full_h = bounds.bottom - bounds.top;
+    if (full_w <= 6.0f || full_h <= 6.0f) return;
+
+    ensure_geometry_cache(factory, bounds);
+
+    const bool is_glass = is_glass_theme(theme_);
+    const float pad_x = 2.0f;
+    const float pad_top = 8.0f;
+    const float pad_bottom = 6.0f;
+    const float height = std::max(4.0f, full_h - pad_top - pad_bottom);
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(rt->CreateSolidColorBrush(make_rgb(255, 255, 255, is_glass ? (18.0f / 255.0f) : (24.0f / 255.0f)), &brush)) || !brush) {
+        return;
+    }
+
+    // Horizontal reference grid lines
+    const float y1 = bounds.top + pad_top + height * 0.20f;
+    const float y2 = bounds.top + pad_top + height * 0.65f;
+    ID2D1StrokeStyle* grid_style = is_glass ? nullptr : dash_stroke_.Get();
+    rt->DrawLine({bounds.left + pad_x, y1}, {bounds.right - pad_x, y1}, brush.Get(), 1.0f, grid_style);
+    rt->DrawLine({bounds.left + pad_x, y2}, {bounds.right - pad_x, y2}, brush.Get(), 1.0f, grid_style);
+
+    if (plot_count_ <= 0) return;
+
+    const D2D1_COLOR_F accent = select_accent_color();
+    const float top_alpha = is_glass ? (88.0f / 255.0f) : (46.0f / 255.0f);
+    D2D1_GRADIENT_STOP stops[2] = {
+        {0.0f, {accent.r, accent.g, accent.b, top_alpha}},
+        {1.0f, {accent.r, accent.g, accent.b, 0.0f}}
+    };
+    ComPtr<ID2D1GradientStopCollection> stop_col;
+    ComPtr<ID2D1LinearGradientBrush> fill_brush;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &stop_col)) && stop_col) {
+        rt->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties({bounds.left, bounds.top}, {bounds.left, bounds.bottom}),
+            stop_col.Get(),
+            &fill_brush);
+    }
+
+    if (fill_brush) {
+        for (const auto& area_geom : cached_area_geoms_) {
+            rt->FillGeometry(area_geom.Get(), fill_brush.Get());
+        }
+    }
+
+    brush->SetColor(accent);
+    const float stroke_w = is_glass ? 1.85f : 1.45f;
+    for (const auto& line_geom : cached_line_geoms_) {
+        rt->DrawGeometry(line_geom.Get(), brush.Get(), stroke_w, round_stroke_.Get());
+    }
 
     // Live endpoint dot with soft radial halo
-    if (latest_slot >= 0 && valid[latest_slot] && line_brush) {
-        const auto tip = all_pts[latest_slot];
+    if (cached_latest_slot_ >= 0 && cached_valid_[cached_latest_slot_]) {
+        const auto tip = cached_pts_[cached_latest_slot_];
         if (is_glass) {
             D2D1_GRADIENT_STOP gstops[2] = {
                 {0.0f, {accent.r, accent.g, accent.b, 145.0f / 255.0f}},
                 {1.0f, {accent.r, accent.g, accent.b, 0.0f}}
             };
             ComPtr<ID2D1GradientStopCollection> gcol;
-            if (SUCCEEDED(dc->CreateGradientStopCollection(gstops, 2, &gcol)) && gcol) {
+            if (SUCCEEDED(rt->CreateGradientStopCollection(gstops, 2, &gcol)) && gcol) {
                 ComPtr<ID2D1RadialGradientBrush> gbrush;
-                if (SUCCEEDED(dc->CreateRadialGradientBrush(
+                if (SUCCEEDED(rt->CreateRadialGradientBrush(
                         D2D1::RadialGradientBrushProperties(tip, {0, 0}, 5.5f, 5.5f),
                         gcol.Get(), &gbrush)) && gbrush) {
-                    dc->FillEllipse(D2D1::Ellipse(tip, 5.5f, 5.5f), gbrush.Get());
+                    rt->FillEllipse(D2D1::Ellipse(tip, 5.5f, 5.5f), gbrush.Get());
                 }
             }
         }
         const float r = is_glass ? 2.6f : 2.1f;
-        dc->FillEllipse(D2D1::Ellipse(tip, r, r), line_brush.Get());
+        rt->FillEllipse(D2D1::Ellipse(tip, r, r), brush.Get());
     }
 
     // Interactive hover scrub crosshair & dot
     if (scrub_slot_.has_value()) {
         const int s = *scrub_slot_;
-        if (s >= 0 && s < plot_count_ && valid[s]) {
-            const auto sp = all_pts[s];
-            ComPtr<ID2D1SolidColorBrush> scrub_brush;
-            dc->CreateSolidColorBrush(make_rgb(255, 255, 255, 80.0f / 255.0f), &scrub_brush);
+        if (s >= 0 && s < plot_count_ && cached_valid_[s]) {
+            const auto sp = cached_pts_[s];
+            brush->SetColor(make_rgb(255, 255, 255, 80.0f / 255.0f));
+            rt->DrawLine({sp.x, bounds.top + 1.0f}, {sp.x, bounds.bottom - 1.0f}, brush.Get(), 1.0f, dash_stroke_.Get());
 
-            const float dashes[] = {2.0f, 2.5f};
-            ComPtr<ID2D1StrokeStyle> sdash;
-            factory->CreateStrokeStyle(
-                D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                                            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f),
-                dashes, 2, &sdash);
+            brush->SetColor(make_rgb(255, 255, 255, 1.0f));
+            rt->FillEllipse(D2D1::Ellipse(sp, 3.0f, 3.0f), brush.Get());
 
-            if (scrub_brush) {
-                dc->DrawLine({sp.x, bounds.top + 1.0f}, {sp.x, bounds.bottom - 1.0f}, scrub_brush.Get(), 1.0f, sdash.Get());
-            }
-
-            ComPtr<ID2D1SolidColorBrush> white_brush;
-            dc->CreateSolidColorBrush(make_rgb(255, 255, 255, 1.0f), &white_brush);
-            if (white_brush) {
-                dc->FillEllipse(D2D1::Ellipse(sp, 3.0f, 3.0f), white_brush.Get());
-            }
-            if (line_brush) {
-                dc->DrawEllipse(D2D1::Ellipse(sp, 3.0f, 3.0f), line_brush.Get(), 1.5f);
-            }
+            brush->SetColor(accent);
+            rt->DrawEllipse(D2D1::Ellipse(sp, 3.0f, 3.0f), brush.Get(), 1.5f);
         }
     }
 }

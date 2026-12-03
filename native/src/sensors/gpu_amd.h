@@ -18,6 +18,7 @@ public:
 
     std::optional<ProcessorReading> read(const GpuDevice& gpu);
     void reset_backoff() noexcept { last_attempt_ms_ = 0; }
+    void invalidate_handles() noexcept;
     void shutdown();
 
 private:
@@ -29,6 +30,8 @@ private:
     void* terminate_fn_ = nullptr;
     void* system_ = nullptr;
     void* perf_services_ = nullptr;
+    std::string cached_gpu_id_;
+    void* cached_gpu_ = nullptr;
 };
 
 } // namespace mmoni

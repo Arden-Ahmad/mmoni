@@ -42,6 +42,7 @@ private:
     uint32_t model_ = 0;
 
     bool pawnio_installed_ = false;
+    uint64_t last_pawnio_retry_ms_ = 0;
     PawnIoClient pawnio_;
     PdhCpuSampler pdh_;
 

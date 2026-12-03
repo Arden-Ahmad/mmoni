@@ -20,6 +20,7 @@ public:
     // Lazy initialization so we never wake a sleeping Optimus dGPU during startup.
     std::optional<ProcessorReading> read(const GpuDevice& gpu);
     void reset_backoff() noexcept;
+    void invalidate_handles() noexcept;
     void shutdown();
 
 private:
@@ -58,6 +59,11 @@ private:
     using pfn_NvAPI_GPU_GetBusSlotId = vendor::NvAPI_Status (*)(vendor::NvPhysicalGpuHandle, uint32_t*);
     pfn_NvAPI_GPU_GetBusId nvapiBusId_ = nullptr;
     pfn_NvAPI_GPU_GetBusSlotId nvapiBusSlotId_ = nullptr;
+
+    std::string cached_nvml_gpu_id_;
+    vendor::nvmlDevice_t cached_nvml_dev_ = nullptr;
+    std::string cached_nvapi_gpu_id_;
+    vendor::NvPhysicalGpuHandle cached_nvapi_handle_ = nullptr;
 };
 
 } // namespace mmoni

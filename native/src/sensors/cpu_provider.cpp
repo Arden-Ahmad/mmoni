@@ -108,13 +108,16 @@ void CpuProvider::init() {
 void CpuProvider::shutdown() {
     pawnio_.close();
     pdh_.close();
-    reset_deltas();
+    has_pkg_energy_ = false;
+    has_pp1_energy_ = false;
+    has_amd_energy_ = false;
 }
 
 void CpuProvider::reset_deltas() noexcept {
     has_pkg_energy_ = false;
     has_pp1_energy_ = false;
     has_amd_energy_ = false;
+    pdh_.reset();
 }
 
 void CpuProvider::init_intel() {
@@ -331,6 +334,18 @@ std::optional<float> CpuProvider::read_intel_igpu_rapl_watts() {
 
 ProcessorReading CpuProvider::read() {
     ProcessorReading out{};
+
+    if (!pawnio_.is_ready() && (vendor_ == Vendor::Intel || (vendor_ == Vendor::Amd && (family_ == 0x17 || family_ == 0x19 || family_ == 0x1A)))) {
+        const uint64_t now = GetTickCount64();
+        if (last_pawnio_retry_ms_ == 0 || now - last_pawnio_retry_ms_ >= 15000ULL) {
+            last_pawnio_retry_ms_ = now;
+            pawnio_installed_ = PawnIoClient::is_installed();
+            if (pawnio_installed_) {
+                if (vendor_ == Vendor::Intel) init_intel();
+                else init_amd();
+            }
+        }
+    }
 
     const auto pdh_sample = pdh_.sample();
     out.load = pdh_sample.load_pct;

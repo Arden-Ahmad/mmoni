@@ -10,16 +10,32 @@ namespace {
 
 bool is_integrated_adapter(const DXGI_ADAPTER_DESC1& desc) noexcept {
     if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) return false;
-    if (desc.VendorId == 0x10DE) return false; // NVIDIA is always discrete on Windows laptops/desktops
+    if (desc.VendorId == 0x10DE) return false;
     if (desc.VendorId == 0x8086) return desc.DedicatedVideoMemory < (2048ULL * 1024ULL * 1024ULL);
     if (desc.VendorId == 0x1002) return desc.DedicatedVideoMemory < (1024ULL * 1024ULL * 1024ULL);
     return false;
 }
 
-bool adapter_has_attached_output(IDXGIAdapter1* adapter) noexcept {
-    if (!adapter) return false;
-    ComPtr<IDXGIOutput> output;
-    return adapter->EnumOutputs(0, &output) != DXGI_ERROR_NOT_FOUND && output != nullptr;
+void inspect_adapter_outputs(IDXGIAdapter1* adapter, HMONITOR target_monitor, bool& has_output, bool& matches_target) noexcept {
+    has_output = false;
+    matches_target = false;
+    if (!adapter) return;
+    for (UINT out_idx = 0;; ++out_idx) {
+        ComPtr<IDXGIOutput> output;
+        if (adapter->EnumOutputs(out_idx, &output) == DXGI_ERROR_NOT_FOUND || !output) {
+            break;
+        }
+        has_output = true;
+        if (target_monitor) {
+            DXGI_OUTPUT_DESC desc{};
+            if (SUCCEEDED(output->GetDesc(&desc)) && desc.Monitor == target_monitor) {
+                matches_target = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
 }
 
 bool same_luid(const LUID& a, const LUID& b) noexcept {
@@ -31,12 +47,13 @@ struct AdapterCandidate {
     LUID luid{};
     bool integrated = false;
     bool has_output = false;
+    bool matches_target = false;
 };
 
-// Enumerates hardware adapters ordered so Optimus/MSHybrid laptops stay on the display-driving iGPU
-// (zero dGPU wake), while MUX / Advanced Optimus / dGPU-wired display setups pick the active display
-// GPU instead of a sleeping headless iGPU (avoiding 150-480 ms cross-adapter wake stalls).
-std::vector<AdapterCandidate> enumerate_preferred_adapters() {
+// Enumerates hardware adapters prioritizing the exact GPU driving the overlay's monitor first
+// (avoiding cross-adapter copy stalls on MUX / hybrid multi-monitor setups), then iGPU+output
+// (Optimus zero-dGPU-wake), dGPU+output, headless iGPU, and headless dGPU.
+std::vector<AdapterCandidate> enumerate_preferred_adapters(HMONITOR target_monitor) {
     std::vector<AdapterCandidate> raw;
     ComPtr<IDXGIFactory6> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
@@ -56,30 +73,72 @@ std::vector<AdapterCandidate> enumerate_preferred_adapters() {
         cand.adapter = std::move(adapter);
         cand.luid = desc.AdapterLuid;
         cand.integrated = is_integrated_adapter(desc);
-        cand.has_output = adapter_has_attached_output(cand.adapter.Get());
+        inspect_adapter_outputs(cand.adapter.Get(), target_monitor, cand.has_output, cand.matches_target);
         raw.push_back(std::move(cand));
     }
 
     std::vector<AdapterCandidate> ordered;
     ordered.reserve(raw.size());
-    auto append_matching = [&](bool need_integrated, bool need_output) {
-        for (const auto& c : raw) {
-            if (c.integrated == need_integrated && c.has_output == need_output) {
-                ordered.push_back(c);
+    std::vector<bool> taken(raw.size(), false);
+
+    auto append_if = [&](auto pred) {
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (!taken[i] && pred(raw[i])) {
+                taken[i] = true;
+                ordered.push_back(raw[i]);
             }
         }
     };
 
-    append_matching(true, true);   // Pass 1: iGPU driving an active display (Optimus / MSHybrid)
-    append_matching(false, true);  // Pass 2: dGPU driving an active display (MUX / Advanced Optimus / dGPU monitor)
-    append_matching(true, false);  // Pass 3: headless iGPU fallback (RDP / display transition)
-    append_matching(false, false); // Pass 4: headless dGPU fallback
+    if (target_monitor) {
+        append_if([](const AdapterCandidate& c) { return c.matches_target && c.integrated; });
+        append_if([](const AdapterCandidate& c) { return c.matches_target && !c.integrated; });
+    }
+    append_if([](const AdapterCandidate& c) { return c.integrated && c.has_output; });
+    append_if([](const AdapterCandidate& c) { return !c.integrated && c.has_output; });
+    append_if([](const AdapterCandidate& c) { return c.integrated && !c.has_output; });
+    append_if([](const AdapterCandidate& c) { return !c.integrated && !c.has_output; });
     return ordered;
 }
 
 } // namespace
 
-bool D2DContext::create_d3d_device() {
+D2DContext::~D2DContext() {
+    reset();
+}
+
+bool D2DContext::ensure_factories() {
+    if (!d2d_factory_) {
+        D2D1_FACTORY_OPTIONS opts{};
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &opts, &d2d_factory_))) {
+            return false;
+        }
+    }
+
+    if (!dwrite_factory_) {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(dwrite_factory_.GetAddressOf())))) {
+            return false;
+        }
+        if (SUCCEEDED(dwrite_factory_->CreateTypography(&tabular_typography_)) && tabular_typography_) {
+            DWRITE_FONT_FEATURE feat{};
+            feat.nameTag = DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES;
+            feat.parameter = 1;
+            tabular_typography_->AddFontFeature(feat);
+        }
+    }
+
+    if (!wic_factory_) {
+        CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
+        if (!wic_factory_) {
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
+        }
+    }
+
+    return d2d_factory_ != nullptr && dwrite_factory_ != nullptr;
+}
+
+bool D2DContext::create_d3d_device(HMONITOR target_monitor) {
     const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
     const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1,
@@ -103,7 +162,7 @@ bool D2DContext::create_d3d_device() {
         return SUCCEEDED(hr) && d3d_device_ != nullptr;
     };
 
-    const auto candidates = enumerate_preferred_adapters();
+    const auto candidates = enumerate_preferred_adapters(target_monitor);
     for (const auto& cand : candidates) {
         if (try_create_on_adapter(cand.adapter.Get())) {
             adapter_luid_ = cand.luid;
@@ -132,54 +191,112 @@ bool D2DContext::create_d3d_device() {
     return false;
 }
 
-bool D2DContext::preferred_adapter_changed() const noexcept {
+bool D2DContext::preferred_adapter_changed(HMONITOR target_monitor) const noexcept {
     if (!d3d_device_) return false;
-    const auto candidates = enumerate_preferred_adapters();
+    const auto candidates = enumerate_preferred_adapters(target_monitor);
     if (candidates.empty()) {
         return !using_warp_;
     }
     return using_warp_ || !same_luid(adapter_luid_, candidates.front().luid);
 }
 
-bool D2DContext::init() {
+HRESULT D2DContext::device_removed_reason() const noexcept {
+    if (!d3d_device_) return S_OK;
+    return d3d_device_->GetDeviceRemovedReason();
+}
+
+void CALLBACK D2DContext::on_device_removed(PVOID param, BOOLEAN timed_out) {
+    if (timed_out) return;
+    auto* self = static_cast<D2DContext*>(param);
+    if (self && self->notify_hwnd_ && self->notify_msg_ != 0) {
+        PostMessageW(self->notify_hwnd_, self->notify_msg_, static_cast<WPARAM>(self->device_generation_), 0);
+    }
+}
+
+void D2DContext::register_device_removed_event(HWND notify_hwnd, UINT notify_msg) {
+    unregister_device_removed_event();
+    if (!d3d_device_ || !notify_hwnd || notify_msg == 0) return;
+
+    ComPtr<ID3D11Device4> dev4;
+    if (FAILED(d3d_device_.As(&dev4)) || !dev4) return;
+
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return;
+
+    DWORD cookie = 0;
+    if (FAILED(dev4->RegisterDeviceRemovedEvent(ev, &cookie))) {
+        CloseHandle(ev);
+        return;
+    }
+
+    notify_hwnd_ = notify_hwnd;
+    notify_msg_ = notify_msg;
+    device_removed_event_ = ev;
+    device_removed_cookie_ = cookie;
+
+    if (!RegisterWaitForSingleObject(
+            &device_removed_wait_,
+            device_removed_event_,
+            &D2DContext::on_device_removed,
+            this,
+            INFINITE,
+            WT_EXECUTEDEFAULT | WT_EXECUTEONLYONCE)) {
+        dev4->UnregisterDeviceRemoved(cookie);
+        CloseHandle(device_removed_event_);
+        device_removed_event_ = nullptr;
+        device_removed_cookie_ = 0;
+        notify_hwnd_ = nullptr;
+        notify_msg_ = 0;
+    }
+}
+
+void D2DContext::unregister_device_removed_event() {
+    if (device_removed_wait_) {
+        UnregisterWaitEx(device_removed_wait_, INVALID_HANDLE_VALUE);
+        device_removed_wait_ = nullptr;
+    }
+    if (device_removed_cookie_ != 0 && d3d_device_) {
+        ComPtr<ID3D11Device4> dev4;
+        if (SUCCEEDED(d3d_device_.As(&dev4)) && dev4) {
+            dev4->UnregisterDeviceRemoved(device_removed_cookie_);
+        }
+        device_removed_cookie_ = 0;
+    }
+    if (device_removed_event_) {
+        CloseHandle(device_removed_event_);
+        device_removed_event_ = nullptr;
+    }
+    notify_hwnd_ = nullptr;
+    notify_msg_ = 0;
+}
+
+bool D2DContext::init(HMONITOR target_monitor) {
     reset();
 
-    if (!d2d_factory_) {
-        D2D1_FACTORY_OPTIONS opts{};
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &opts, &d2d_factory_))) {
-            return false;
-        }
+    if (!ensure_factories()) {
+        return false;
     }
 
-    if (!dwrite_factory_) {
-        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                       reinterpret_cast<IUnknown**>(dwrite_factory_.GetAddressOf())))) {
-            return false;
-        }
-        if (SUCCEEDED(dwrite_factory_->CreateTypography(&tabular_typography_)) && tabular_typography_) {
-            DWRITE_FONT_FEATURE feat{};
-            feat.nameTag = DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES;
-            feat.parameter = 1;
-            tabular_typography_->AddFontFeature(feat);
-        }
-    }
-
-    if (!create_d3d_device()) {
+    if (!create_d3d_device(target_monitor)) {
         return false;
     }
 
     if (FAILED(d3d_device_.As(&dxgi_device_)) || !dxgi_device_) {
+        reset();
         return false;
     }
 
     if (FAILED(d2d_factory_->CreateDevice(dxgi_device_.Get(), &d2d_device_)) || !d2d_device_) {
+        reset();
         return false;
     }
 
+    ++device_generation_;
     return true;
 }
 
 void D2DContext::reset() {
+    unregister_device_removed_event();
     d2d_device_.Reset();
     dxgi_device_.Reset();
     d3d_device_.Reset();

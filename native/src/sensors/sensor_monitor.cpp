@@ -80,6 +80,7 @@ struct SensorMonitor::WorkerState {
     std::atomic<bool> paused{false};
     std::atomic<bool> reset_deltas_pending{false};
     std::atomic<bool> refresh_topology_pending{false};
+    HANDLE stop_event = nullptr;
     HANDLE wake_event = nullptr;
 
     bool initialized = false;
@@ -94,6 +95,10 @@ struct SensorMonitor::WorkerState {
 
     ~WorkerState() {
         shutdown();
+        if (stop_event) {
+            CloseHandle(stop_event);
+            stop_event = nullptr;
+        }
         if (wake_event) {
             CloseHandle(wake_event);
             wake_event = nullptr;
@@ -224,63 +229,71 @@ struct SensorMonitor::WorkerState {
     }
 
     SensorSnapshot read_snapshot() {
-        if (refresh_topology_pending.exchange(false, std::memory_order_acq_rel)) {
-            nvidia.reset_backoff();
-            amd.reset_backoff();
-            intel_gpu.reset_backoff();
-            discover_gpus();
-        }
-        if (reset_deltas_pending.exchange(false, std::memory_order_acq_rel)) {
-            cpu.reset_deltas();
-            intel_gpu.reset_deltas();
-        }
-
         SensorSnapshot snap{};
         snap.timestamp_ms = GetTickCount64();
-        snap.cpu_name = cpu.name();
-        snap.gpus = gpus;
-        snap.pawnio_installed = cpu.pawnio_installed();
 
-        std::optional<std::string> pref_id;
-        {
-            std::lock_guard lock(gpu_id_mutex);
-            pref_id = preferred_gpu_id;
-        }
+        try {
+            if (refresh_topology_pending.exchange(false, std::memory_order_acq_rel)) {
+                nvidia.invalidate_handles();
+                nvidia.reset_backoff();
+                amd.invalidate_handles();
+                amd.reset_backoff();
+                intel_gpu.shutdown();
+                intel_gpu.reset_backoff();
+                discover_gpus();
+            }
+            if (reset_deltas_pending.exchange(false, std::memory_order_acq_rel)) {
+                cpu.reset_deltas();
+                intel_gpu.reset_deltas();
+            }
 
-        const GpuDevice* selected = nullptr;
-        if (pref_id.has_value()) {
-            selected = match_preferred_gpu(gpus, *pref_id);
-        }
-        if (!selected && !gpus.empty()) {
-            selected = &gpus[0];
-        }
+            snap.cpu_name = cpu.name();
+            snap.gpus = gpus;
+            snap.pawnio_installed = cpu.pawnio_installed();
 
-        LARGE_INTEGER t0{}, t1{}, t2{};
-        QueryPerformanceCounter(&t0);
-        snap.cpu = cpu.read();
-        QueryPerformanceCounter(&t1);
+            std::optional<std::string> pref_id;
+            {
+                std::lock_guard lock(gpu_id_mutex);
+                pref_id = preferred_gpu_id;
+            }
 
-        if (selected) {
-            snap.selected_gpu = *selected;
-            const bool check_sleep = has_hybrid_gpus && selected->is_discrete;
-            if (check_sleep && sleep_guard.is_adapter_sleeping(*selected)) {
-                ProcessorReading sleeping{};
-                sleeping.is_sleeping = true;
-                snap.gpu = sleeping;
-            } else {
-                if (selected->vendor_id == kVendorNvidia) {
-                    snap.gpu = nvidia.read(*selected);
-                } else if (selected->vendor_id == kVendorAmd) {
-                    snap.gpu = amd.read(*selected);
-                } else if (selected->vendor_id == kVendorIntel) {
-                    snap.gpu = intel_gpu.read(*selected, &cpu);
+            const GpuDevice* selected = nullptr;
+            if (pref_id.has_value()) {
+                selected = match_preferred_gpu(gpus, *pref_id);
+            }
+            if (!selected && !gpus.empty()) {
+                selected = &gpus[0];
+            }
+
+            LARGE_INTEGER t0{}, t1{}, t2{};
+            QueryPerformanceCounter(&t0);
+            snap.cpu = cpu.read();
+            QueryPerformanceCounter(&t1);
+
+            if (selected) {
+                snap.selected_gpu = *selected;
+                const bool check_sleep = has_hybrid_gpus && selected->is_discrete;
+                if (check_sleep && sleep_guard.is_adapter_sleeping(*selected)) {
+                    ProcessorReading sleeping{};
+                    sleeping.is_sleeping = true;
+                    snap.gpu = sleeping;
+                } else {
+                    if (selected->vendor_id == kVendorNvidia) {
+                        snap.gpu = nvidia.read(*selected);
+                    } else if (selected->vendor_id == kVendorAmd) {
+                        snap.gpu = amd.read(*selected);
+                    } else if (selected->vendor_id == kVendorIntel) {
+                        snap.gpu = intel_gpu.read(*selected, &cpu);
+                    }
                 }
             }
-        }
-        QueryPerformanceCounter(&t2);
+            QueryPerformanceCounter(&t2);
 
-        snap.cpu_poll_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(qpc_freq);
-        snap.gpu_poll_ms = static_cast<double>(t2.QuadPart - t1.QuadPart) * 1000.0 / static_cast<double>(qpc_freq);
+            snap.cpu_poll_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(qpc_freq);
+            snap.gpu_poll_ms = static_cast<double>(t2.QuadPart - t1.QuadPart) * 1000.0 / static_cast<double>(qpc_freq);
+        } catch (...) {
+            snap.error = "Sensor polling failed";
+        }
         return snap;
     }
 };
@@ -308,20 +321,51 @@ DWORD WINAPI SensorMonitor::worker_thread_proc(LPVOID param) {
         timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
 
-    if (timer) {
-        // Wait 150 ms after init so PDH and RAPL have a valid first delta, then tick strictly every 1000 ms.
+    auto arm_timer = [&](LONGLONG initial_due_100ns) {
+        if (!timer) return;
         LARGE_INTEGER due{};
-        due.QuadPart = -1500000LL;
+        due.QuadPart = initial_due_100ns;
         SetWaitableTimer(timer, &due, 1000, nullptr, nullptr, FALSE);
+    };
+
+    bool timer_armed = false;
+    if (!st->paused.load(std::memory_order_acquire)) {
+        // Wait 150 ms after init so PDH and RAPL have a valid first delta, then tick every 1000 ms.
+        arm_timer(-1500000LL);
+        timer_armed = (timer != nullptr);
     }
 
-    HANDLE waits[2] = {st->wake_event, timer};
-    const DWORD wait_count = timer ? 2u : 1u;
+    HANDLE active_waits[3] = {st->stop_event, st->wake_event, timer};
+    HANDLE paused_waits[2] = {st->stop_event, st->wake_event};
 
     while (!st->stop_requested.load(std::memory_order_acquire)) {
-        DWORD res = WaitForMultipleObjects(wait_count, waits, FALSE, timer ? INFINITE : 1000);
+        const bool is_paused = st->paused.load(std::memory_order_acquire);
+        if (is_paused) {
+            if (timer_armed && timer) {
+                CancelWaitableTimer(timer);
+                timer_armed = false;
+            }
+            // Zero wakeups per second while hidden/locked.
+            DWORD res = WaitForMultipleObjects(2, paused_waits, FALSE, INFINITE);
+            if (res == WAIT_OBJECT_0 || st->stop_requested.load(std::memory_order_acquire)) {
+                break;
+            }
+            continue;
+        }
+
+        if (!timer_armed && timer) {
+            arm_timer(-1500000LL);
+            timer_armed = true;
+        }
+
+        const DWORD wait_count = timer ? 3u : 2u;
+        DWORD res = WaitForMultipleObjects(wait_count, active_waits, FALSE, timer ? INFINITE : 1000);
         if (res == WAIT_OBJECT_0 || st->stop_requested.load(std::memory_order_acquire)) {
             break;
+        }
+        if (res == WAIT_OBJECT_0 + 1) {
+            // Woken due to pause/resume/topology state change; re-evaluate loop state before polling.
+            continue;
         }
 
         if (!st->paused.load(std::memory_order_acquire)) {
@@ -343,8 +387,13 @@ DWORD WINAPI SensorMonitor::worker_thread_proc(LPVOID param) {
 void SensorMonitor::start() {
     if (worker_handle_) return;
     state_->stop_requested.store(false, std::memory_order_release);
+    if (!state_->stop_event) {
+        state_->stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ResetEvent(state_->stop_event);
+    }
     if (!state_->wake_event) {
-        state_->wake_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        state_->wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     } else {
         ResetEvent(state_->wake_event);
     }
@@ -358,11 +407,13 @@ void SensorMonitor::start() {
 
 void SensorMonitor::stop() {
     state_->stop_requested.store(true, std::memory_order_release);
+    if (state_->stop_event) {
+        SetEvent(state_->stop_event);
+    }
     if (state_->wake_event) {
         SetEvent(state_->wake_event);
     }
     if (worker_handle_) {
-        // Bounded shutdown wait (1500 ms) so a hung GPU/PawnIO driver can never freeze app exit.
         WaitForSingleObject(worker_handle_, 1500);
         CloseHandle(worker_handle_);
         worker_handle_ = nullptr;
@@ -375,15 +426,23 @@ void SensorMonitor::select_gpu(std::optional<std::string> id) {
 }
 
 void SensorMonitor::set_paused(bool paused) noexcept {
+    if (!paused) {
+        // Set delta reset BEFORE publishing unpaused state so the worker never reads stale deltas.
+        if (state_->paused.load(std::memory_order_acquire)) {
+            state_->reset_deltas_pending.store(true, std::memory_order_release);
+        }
+    }
     const bool prev = state_->paused.exchange(paused, std::memory_order_acq_rel);
-    if (prev && !paused) {
-        // Resuming after a pause: reset RAPL/IGCL energy delta baselines so stale spans are ignored.
-        state_->reset_deltas_pending.store(true, std::memory_order_release);
+    if (prev != paused && state_->wake_event) {
+        SetEvent(state_->wake_event);
     }
 }
 
 void SensorMonitor::request_topology_refresh() noexcept {
     state_->refresh_topology_pending.store(true, std::memory_order_release);
+    if (state_->wake_event) {
+        SetEvent(state_->wake_event);
+    }
 }
 
 void SensorMonitor::init_sync() {

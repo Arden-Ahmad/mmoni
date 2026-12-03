@@ -90,6 +90,11 @@ void PdhCpuSampler::close() {
     }
 }
 
+void PdhCpuSampler::reset() {
+    // Mark unprimed without collecting immediately so the next two 1 Hz polls form a valid spaced interval.
+    primed_ = false;
+}
+
 PdhCpuSample PdhCpuSampler::sample() {
     PdhCpuSample out{};
     if (!query_) return out;

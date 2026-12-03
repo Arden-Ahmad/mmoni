@@ -9,6 +9,8 @@
 #include "ui/overlay_renderer.h"
 
 #include <windows.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <atomic>
 #include <functional>
 #include <optional>
@@ -22,7 +24,7 @@ public:
     struct Callbacks {
         std::function<void(POINT)> on_moved;
         std::function<void(TimeRange)> on_range_changed;
-        std::function<void(UINT, WPARAM, LPARAM)> on_custom_message;
+        std::function<void()> on_foreground_changed;
     };
 
     OverlayView(const UserSettings& settings, bool elevated, Callbacks callbacks);
@@ -34,14 +36,22 @@ public:
     bool create(HINSTANCE instance);
     void destroy();
 
-    HWND hwnd() const noexcept { return hwnd_; }
+    HWND interactive_hwnd() const noexcept { return hwnd_; }
+    HWND passive_hwnd() const noexcept { return passive_hwnd_; }
+    HWND active_hwnd() const noexcept { return passive_visible_ ? passive_hwnd_ : hwnd_; }
+    HMONITOR current_monitor() const noexcept { return placement_.monitor; }
     bool is_visible() const noexcept { return visible_; }
 
     void show();
     void hide();
-    void place_overlay();
+    void place_overlay(HMONITOR preferred_monitor = nullptr, bool assert_zorder = true);
     void handle_display_change();
+    void handle_power_resume();
+    void handle_taskbar_recreated();
     void ensure_topmost();
+    void schedule_reconcile();
+    void reconcile_window_state(bool force_raise = false);
+    void rescue_and_summon();
 
     void apply_settings(const UserSettings& updated);
     void display_snapshot(const SensorSnapshot& snapshot);
@@ -49,8 +59,10 @@ public:
     void reset_peaks();
 
 private:
-    static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
-    LRESULT handle_message(UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK interactive_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK passive_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT handle_interactive_message(UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT handle_passive_message(UINT msg, WPARAM wp, LPARAM lp);
 
     double minimal_width() const noexcept;
     double minimal_height() const noexcept;
@@ -64,8 +76,13 @@ private:
     D2D1_RECT_F get_chrome_rect(IslandState st) const noexcept;
     D2D1_RECT_F get_micro_bar_rect() const noexcept;
 
-    bool effective_click_through() const noexcept;
-    void sync_compositor_opacity();
+    bool wants_passive_mode() const noexcept;
+    bool ensure_passive_surface(int width_px, int height_px, float dpi_x, float dpi_y);
+    void release_passive_surface() noexcept;
+    bool render_passive_frame(const OverlayRenderState& st, const D2D1_RECT_F& draw_rect, float opacity);
+    void hide_passive_window() noexcept;
+    void hide_interactive_window() noexcept;
+
     void install_win_hooks();
     void remove_win_hooks();
     static void CALLBACK on_win_event(
@@ -91,6 +108,7 @@ private:
     void cancel_hover();
     void handle_hover_timer();
     static void CALLBACK on_hover_timer(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER);
+    void cancel_drag_and_press(bool redraw);
 
     void transition_to(IslandState next, bool immediate = false);
     void start_vsync_pacer();
@@ -101,15 +119,19 @@ private:
     void render_now();
     void sync_input_region(const D2D1_RECT_F& rect_dip, float radius_dip);
     void clear_input_region();
-    void sync_overlay_input();
+
     bool recover_graphics_device(bool force = false);
+    void schedule_graphics_recovery();
+    void cancel_graphics_recovery();
+
     struct MinimalVisualKey {
-        std::optional<float> cpu_temperature;
-        std::optional<float> gpu_temperature;
+        int cpu_temp_key = -999999;
+        int gpu_temp_key = -999999;
         int cpu_secondary = 0;
         int gpu_secondary = 0;
         bool gpu_sleeping = false;
         bool micro_bar = false;
+        bool passive = false;
 
         bool operator==(const MinimalVisualKey&) const = default;
     };
@@ -123,8 +145,11 @@ private:
     Callbacks callbacks_;
 
     HWND hwnd_ = nullptr;
+    HWND passive_hwnd_ = nullptr;
     HINSTANCE instance_ = nullptr;
     bool visible_ = false;
+    bool interactive_visible_ = false;
+    bool passive_visible_ = false;
     bool mouse_tracked_ = false;
     PTP_TIMER hover_timer_ = nullptr;
     HoverAction hover_action_ = HoverAction::None;
@@ -133,6 +158,18 @@ private:
     D2DContext d2d_;
     CompositorHost compositor_;
     OverlayRenderer renderer_;
+
+    // Passive layered window software rendering resources (WIC + top-down DIB).
+    Microsoft::WRL::ComPtr<IWICBitmap> passive_wic_bitmap_;
+    Microsoft::WRL::ComPtr<ID2D1RenderTarget> passive_rt_;
+    HDC passive_dc_ = nullptr;
+    HBITMAP passive_dib_ = nullptr;
+    HBITMAP passive_old_bmp_ = nullptr;
+    void* passive_bits_ = nullptr;
+    int passive_w_ = 0;
+    int passive_h_ = 0;
+    float passive_dpi_x_ = 96.0f;
+    float passive_dpi_y_ = 96.0f;
 
     RingBuffer cpu_history_;
     RingBuffer gpu_history_;
@@ -165,7 +202,7 @@ private:
     POINT drag_start_hwnd_{};
     HitRegion drag_origin_region_ = HitRegion::None;
 
-    // The worker waits for the compositor clock only while animating.
+    // Vsync animation pacer (active only while animating).
     double qpc_to_ms_ = 0.0;
     double last_animation_frame_ms_ = 0.0;
     std::atomic<bool> vsync_stop_{false};
@@ -205,23 +242,32 @@ private:
     bool presence_retracted_ = false;
     bool presence_summoned_ = false;
     bool presence_timer_active_ = false;
+    DWORD presence_timer_interval_ms_ = 0;
     double dodge_leave_ms_ = 0.0;
     double top_dwell_start_ms_ = 0.0;
+    double rescue_grace_until_ms_ = 0.0;
     bool retract_animating_ = false;
-    bool reveal_input_pending_ = false;
     double retract_start_ms_ = 0.0;
     double retract_duration_ms_ = 180.0;
     float retract_from_ = 0.0f;
     float retract_to_ = 0.0f;
     float cur_retract_ = 0.0f;
-    float last_compositor_opacity_ = -1.0f;
 
     std::optional<MinimalVisualKey> last_minimal_visual_;
 
-    // Last applied HWND input region (pixels) & device-lost recovery throttle
+    // Last applied interactive HWND input region (pixels)
     RECT last_rgn_rect_{};
     int last_rgn_rad_ = -1;
+
+    // Recovery & reconciliation timers
+    bool graphics_needs_recovery_ = false;
+    bool recovery_timer_active_ = false;
+    int recovery_attempt_ = 0;
     uint64_t last_recover_ms_ = 0;
+    bool watchdog_timer_active_ = false;
+    bool reconcile_pending_ = false;
+    bool placing_overlay_ = false;
+    int consecutive_render_failures_ = 0;
 };
 
 } // namespace mmoni

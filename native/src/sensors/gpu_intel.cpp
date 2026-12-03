@@ -46,7 +46,8 @@ IntelGpuProvider::~IntelGpuProvider() {
 
 void IntelGpuProvider::reset_deltas() noexcept {
     for (auto& d : devices_) {
-        d.has_prev = false;
+        d.has_prev_energy = false;
+        d.has_prev_activity = false;
     }
 }
 
@@ -201,6 +202,7 @@ std::optional<ProcessorReading> IntelGpuProvider::read(const GpuDevice& gpu, Cpu
             t.Version = 0;
 
             if (telem_fn(static_cast<ctl_device_adapter_handle_t>(chosen->handle), &t) == CTL_RESULT_SUCCESS) {
+                chosen->consecutive_failures = 0;
                 if (auto temp = read_telemetry_item(t.gpuCurrentTemperature)) {
                     if (*temp >= -20.0 && *temp <= 140.0) {
                         r.temperature = static_cast<float>(*temp);
@@ -219,23 +221,37 @@ std::optional<ProcessorReading> IntelGpuProvider::read(const GpuDevice& gpu, Cpu
 
                 const auto ts_opt = read_telemetry_item(t.timeStamp);
                 const auto energy_opt = read_telemetry_item(t.gpuEnergyCounter);
-                const auto act_opt = read_telemetry_item(t.globalActivityCounter).has_value()
-                    ? read_telemetry_item(t.globalActivityCounter)
+                const auto global_act_opt = read_telemetry_item(t.globalActivityCounter);
+                const bool act_is_global = global_act_opt.has_value();
+                const auto act_opt = act_is_global
+                    ? global_act_opt
                     : read_telemetry_item(t.renderComputeActivityCounter);
 
                 if (ts_opt.has_value()) {
                     const double ts = *ts_opt;
-                    if (chosen->has_prev && ts > chosen->prev_ts) {
-                        const double dt = ts - chosen->prev_ts;
-                        if (dt > 0.05 && dt < 30.0) {
-                            if (energy_opt.has_value() && *energy_opt >= chosen->prev_energy) {
+                    if (energy_opt.has_value()) {
+                        if (chosen->has_prev_energy && ts > chosen->prev_energy_ts) {
+                            const double dt = ts - chosen->prev_energy_ts;
+                            if (dt > 0.05 && dt < 30.0 && *energy_opt >= chosen->prev_energy) {
                                 const double watts = (*energy_opt - chosen->prev_energy) / dt;
                                 if (std::isfinite(watts) && watts >= 0.0 && watts < 600.0) {
                                     r.power = static_cast<float>(watts);
                                     got_any = true;
                                 }
                             }
-                            if (act_opt.has_value() && *act_opt >= chosen->prev_activity) {
+                        }
+                        chosen->prev_energy = *energy_opt;
+                        chosen->prev_energy_ts = ts;
+                        chosen->has_prev_energy = true;
+                    }
+
+                    if (act_opt.has_value()) {
+                        // Only diff samples from the same cumulative activity counter.
+                        if (chosen->has_prev_activity &&
+                            chosen->prev_activity_is_global == act_is_global &&
+                            ts > chosen->prev_activity_ts) {
+                            const double dt = ts - chosen->prev_activity_ts;
+                            if (dt > 0.05 && dt < 30.0 && *act_opt >= chosen->prev_activity) {
                                 const double util = ((*act_opt - chosen->prev_activity) / dt) * 100.0;
                                 if (std::isfinite(util)) {
                                     r.load = std::clamp(static_cast<float>(util), 0.0f, 100.0f);
@@ -243,11 +259,18 @@ std::optional<ProcessorReading> IntelGpuProvider::read(const GpuDevice& gpu, Cpu
                                 }
                             }
                         }
+                        chosen->prev_activity = *act_opt;
+                        chosen->prev_activity_ts = ts;
+                        chosen->prev_activity_is_global = act_is_global;
+                        chosen->has_prev_activity = true;
                     }
-                    chosen->prev_ts = ts;
-                    if (energy_opt.has_value()) chosen->prev_energy = *energy_opt;
-                    if (act_opt.has_value()) chosen->prev_activity = *act_opt;
-                    chosen->has_prev = true;
+                }
+            } else {
+                chosen->has_prev_energy = false;
+                chosen->has_prev_activity = false;
+                if (++chosen->consecutive_failures >= 3) {
+                    // Re-enumerate IGCL handles on next backoff window if driver reset invalidated handles.
+                    shutdown();
                 }
             }
         }

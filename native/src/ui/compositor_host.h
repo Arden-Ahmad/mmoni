@@ -30,7 +30,7 @@ public:
     RenderStatus resize_surface(int pixel_width, int pixel_height, float dpi_x, float dpi_y);
 
     // Positions, clips, and tunes the native Win11 DWM blurred+saturated HostBackdropBrush behind the active chrome rect.
-    void update_backdrop(
+    RenderStatus update_backdrop(
         bool visible,
         VisualTheme theme,
         float dpi_scale,
@@ -40,12 +40,13 @@ public:
         float height_px,
         float radius_px);
 
-    // Begins a retained Direct2D draw pass into the DirectComposition surface and checks EndDraw HRESULT.
-    RenderStatus render(const std::function<void(ID2D1DeviceContext*, float dpi_x, float dpi_y)>& draw_fn);
+    // Begins a retained Direct2D draw pass into the DirectComposition surface and guarantees EndDraw.
+    RenderStatus render(const std::function<bool(ID2D1RenderTarget*, float dpi_x, float dpi_y)>& draw_fn);
 
-    void set_opacity(float opacity);
+    RenderStatus set_opacity(float opacity);
     bool is_ready() const noexcept;
     bool backdrop_supported() const noexcept;
+    HRESULT last_error_hr() const noexcept;
 
 private:
     struct Impl;

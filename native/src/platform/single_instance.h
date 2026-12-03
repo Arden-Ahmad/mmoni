@@ -11,6 +11,9 @@ constexpr UINT WM_MMONI_SNAPSHOT = WM_APP + 3;
 constexpr UINT WM_MMONI_TRAY = WM_APP + 4;
 constexpr UINT WM_MMONI_ANIM_TICK = WM_APP + 5;
 constexpr UINT WM_MMONI_HOVER_TIMER = WM_APP + 6;
+constexpr UINT WM_MMONI_DEVICE_LOST = WM_APP + 7;
+constexpr UINT WM_MMONI_RECONCILE = WM_APP + 8;
+constexpr UINT WM_MMONI_STARTUP_CHECKED = WM_APP + 9;
 
 class SingleInstance {
 public:

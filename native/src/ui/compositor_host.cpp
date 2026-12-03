@@ -32,12 +32,18 @@ using pfn_CreateDispatcherQueueController = HRESULT(WINAPI*)(
     DispatcherQueueOptions options,
     ABI::Windows::System::IDispatcherQueueController** dispatcherQueueController);
 
+constexpr HRESULT kDcompSurfaceBeingRendered = static_cast<HRESULT>(0x88980802);
+constexpr HRESULT kDcompSurfaceNotBeingRendered = static_cast<HRESULT>(0x88980803);
+
 bool is_device_lost_hr(HRESULT hr) noexcept {
     return hr == DXGI_ERROR_DEVICE_REMOVED ||
            hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG ||
            hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR ||
            hr == D2DERR_RECREATE_TARGET ||
-           hr == RO_E_CLOSED;
+           hr == RO_E_CLOSED ||
+           hr == kDcompSurfaceBeingRendered ||
+           hr == kDcompSurfaceNotBeingRendered;
 }
 
 struct BackdropTuning {
@@ -108,7 +114,6 @@ struct DwmGaussianBlurEffect
                     return S_OK;
                 }
                 case D2D1_GAUSSIANBLUR_PROP_BORDER_MODE: {
-                    // Hard border mode prevents dark/transparent halo bleed at the rounded clip boundary.
                     auto pv = winrt::box_value(static_cast<uint32_t>(D2D1_BORDER_MODE_HARD))
                                   .as<ABI::Windows::Foundation::IPropertyValue>();
                     *value = pv.detach();
@@ -247,6 +252,17 @@ wuc::CompositionEffectBrush create_backdrop_effect(
     }
 }
 
+struct EndDrawGuard {
+    ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop* interop = nullptr;
+    bool active = false;
+
+    ~EndDrawGuard() {
+        if (active && interop) {
+            interop->EndDraw();
+        }
+    }
+};
+
 } // namespace
 
 struct CompositorHost::Impl {
@@ -277,6 +293,7 @@ struct CompositorHost::Impl {
     int surface_h = 0;
     float dpi_x = 96.0f;
     float dpi_y = 96.0f;
+    HRESULT last_hr = S_OK;
 
     bool last_bd_vis = false;
     VisualTheme last_theme = VisualTheme::PrecisionDark;
@@ -288,23 +305,39 @@ CompositorHost::CompositorHost() : impl_(std::make_unique<Impl>()) {}
 
 CompositorHost::~CompositorHost() {
     shutdown();
+    if (impl_ && impl_->core_messaging_dll) {
+        FreeLibrary(impl_->core_messaging_dll);
+        impl_->core_messaging_dll = nullptr;
+    }
 }
 
 bool CompositorHost::init(HWND hwnd, D2DContext* d2d) {
     shutdown();
-    if (!hwnd || !d2d || !d2d->is_ready()) return false;
+    if (!hwnd || !d2d || !d2d->is_ready()) {
+        impl_->last_hr = E_INVALIDARG;
+        return false;
+    }
 
     impl_->hwnd = hwnd;
     impl_->d2d = d2d;
+    impl_->last_hr = S_OK;
 
     try {
         if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
-            impl_->core_messaging_dll = LoadLibraryExW(L"CoreMessaging.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if (!impl_->core_messaging_dll) return false;
+            if (!impl_->core_messaging_dll) {
+                impl_->core_messaging_dll = LoadLibraryExW(L"CoreMessaging.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            }
+            if (!impl_->core_messaging_dll) {
+                impl_->last_hr = HRESULT_FROM_WIN32(GetLastError());
+                return false;
+            }
 
             auto create_dq = reinterpret_cast<pfn_CreateDispatcherQueueController>(
                 GetProcAddress(impl_->core_messaging_dll, "CreateDispatcherQueueController"));
-            if (!create_dq) return false;
+            if (!create_dq) {
+                impl_->last_hr = E_NOINTERFACE;
+                return false;
+            }
 
             DispatcherQueueOptions opts{};
             opts.dwSize = sizeof(opts);
@@ -312,7 +345,9 @@ bool CompositorHost::init(HWND hwnd, D2DContext* d2d) {
             opts.apartmentType = DQTAT_COM_NONE;
 
             ABI::Windows::System::IDispatcherQueueController* raw_ctrl = nullptr;
-            if (FAILED(create_dq(opts, &raw_ctrl)) || !raw_ctrl) {
+            HRESULT dq_hr = create_dq(opts, &raw_ctrl);
+            if (FAILED(dq_hr) || !raw_ctrl) {
+                impl_->last_hr = dq_hr;
                 return false;
             }
             winrt::attach_abi(impl_->dq_controller, raw_ctrl);
@@ -322,7 +357,10 @@ bool CompositorHost::init(HWND hwnd, D2DContext* d2d) {
 
         auto desktop_interop = impl_->compositor.as<ABI::Windows::UI::Composition::Desktop::ICompositorDesktopInterop>();
         ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget* raw_target = nullptr;
-        if (FAILED(desktop_interop->CreateDesktopWindowTarget(hwnd, TRUE, &raw_target)) || !raw_target) {
+        HRESULT target_hr = desktop_interop->CreateDesktopWindowTarget(hwnd, TRUE, &raw_target);
+        if (FAILED(target_hr) || !raw_target) {
+            impl_->last_hr = target_hr;
+            shutdown();
             return false;
         }
         winrt::attach_abi(impl_->target, raw_target);
@@ -355,7 +393,10 @@ bool CompositorHost::init(HWND hwnd, D2DContext* d2d) {
         // Layer 2: Direct2D / DirectWrite retained drawing surface on active-display DX11 device.
         auto comp_interop = impl_->compositor.as<ABI::Windows::UI::Composition::ICompositorInterop>();
         ABI::Windows::UI::Composition::ICompositionGraphicsDevice* raw_gfx = nullptr;
-        if (FAILED(comp_interop->CreateGraphicsDevice(d2d->d2d_device(), &raw_gfx)) || !raw_gfx) {
+        HRESULT gfx_hr = comp_interop->CreateGraphicsDevice(d2d->d2d_device(), &raw_gfx);
+        if (FAILED(gfx_hr) || !raw_gfx) {
+            impl_->last_hr = gfx_hr;
+            shutdown();
             return false;
         }
         winrt::attach_abi(impl_->graphics_device, raw_gfx);
@@ -369,7 +410,12 @@ bool CompositorHost::init(HWND hwnd, D2DContext* d2d) {
         impl_->root.Children().InsertAtTop(impl_->surface_visual);
 
         return true;
+    } catch (const winrt::hresult_error& e) {
+        impl_->last_hr = e.code();
+        shutdown();
+        return false;
     } catch (...) {
+        impl_->last_hr = E_FAIL;
         shutdown();
         return false;
     }
@@ -406,11 +452,21 @@ void CompositorHost::shutdown() {
 }
 
 bool CompositorHost::is_ready() const noexcept {
-    return impl_ && impl_->compositor != nullptr && impl_->graphics_device != nullptr;
+    return impl_ &&
+           impl_->compositor != nullptr &&
+           impl_->target != nullptr &&
+           impl_->root != nullptr &&
+           impl_->graphics_device != nullptr &&
+           impl_->surface_visual != nullptr &&
+           impl_->surface_brush != nullptr;
 }
 
 bool CompositorHost::backdrop_supported() const noexcept {
     return impl_ && impl_->backdrop_supported;
+}
+
+HRESULT CompositorHost::last_error_hr() const noexcept {
+    return impl_ ? impl_->last_hr : E_FAIL;
 }
 
 RenderStatus CompositorHost::resize_surface(int pixel_width, int pixel_height, float dpi_x, float dpi_y) {
@@ -426,25 +482,28 @@ RenderStatus CompositorHost::resize_surface(int pixel_width, int pixel_height, f
 
     try {
         const winrt::Windows::Foundation::Size sz{static_cast<float>(pixel_width), static_cast<float>(pixel_height)};
-        if (!impl_->drawing_surface) {
-            impl_->drawing_surface = impl_->graphics_device.CreateDrawingSurface(
+        auto create_and_bind = [&]() {
+            auto next_surface = impl_->graphics_device.CreateDrawingSurface(
                 sz,
                 winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 winrt::Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
-            impl_->surface_brush.Surface(impl_->drawing_surface);
+            // Bind to brush BEFORE committing drawing_surface so a failed setter never strands draws off-screen.
+            impl_->surface_brush.Surface(next_surface);
+            impl_->drawing_surface = std::move(next_surface);
+        };
+
+        if (!impl_->drawing_surface) {
+            create_and_bind();
         } else {
             auto surface_interop = impl_->drawing_surface.as<ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop>();
             SIZE new_sz{pixel_width, pixel_height};
             HRESULT hr = surface_interop->Resize(new_sz);
             if (is_device_lost_hr(hr)) {
+                impl_->last_hr = hr;
                 return RenderStatus::DeviceLost;
             }
             if (FAILED(hr)) {
-                impl_->drawing_surface = impl_->graphics_device.CreateDrawingSurface(
-                    sz,
-                    winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    winrt::Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
-                impl_->surface_brush.Surface(impl_->drawing_surface);
+                create_and_bind();
             }
         }
 
@@ -453,15 +512,18 @@ RenderStatus CompositorHost::resize_surface(int pixel_width, int pixel_height, f
         impl_->surface_visual.Size(fsz);
         impl_->surface_w = pixel_width;
         impl_->surface_h = pixel_height;
+        impl_->last_hr = S_OK;
         return RenderStatus::Ok;
     } catch (const winrt::hresult_error& e) {
+        impl_->last_hr = e.code();
         return is_device_lost_hr(e.code()) ? RenderStatus::DeviceLost : RenderStatus::Failed;
     } catch (...) {
+        impl_->last_hr = E_FAIL;
         return RenderStatus::Failed;
     }
 }
 
-void CompositorHost::update_backdrop(
+RenderStatus CompositorHost::update_backdrop(
     bool visible,
     VisualTheme theme,
     float dpi_scale,
@@ -471,7 +533,8 @@ void CompositorHost::update_backdrop(
     float height_px,
     float radius_px) {
 
-    if (!is_ready() || !impl_->backdrop_supported || !impl_->backdrop_visual) return;
+    if (!is_ready()) return RenderStatus::DeviceLost;
+    if (!impl_->backdrop_supported || !impl_->backdrop_visual) return RenderStatus::Ok;
 
     const bool material_changed = visible &&
         (theme != impl_->last_theme || std::fabs(dpi_scale - impl_->last_dpi_scale) > 0.01f);
@@ -485,7 +548,7 @@ void CompositorHost::update_backdrop(
                      std::fabs(radius_px - impl_->last_bd_r) >= 0.25f));
 
     if (!material_changed && !geom_changed) {
-        return;
+        return RenderStatus::Ok;
     }
 
     if (material_changed) {
@@ -509,6 +572,11 @@ void CompositorHost::update_backdrop(
                     props.InsertScalar(L"Sat.Saturation", tuning.saturation);
                 }
                 brush = impl_->backdrop_effect_brush;
+            } catch (const winrt::hresult_error& e) {
+                if (is_device_lost_hr(e.code())) {
+                    impl_->last_hr = e.code();
+                    return RenderStatus::DeviceLost;
+                }
             } catch (...) {
             }
         }
@@ -517,18 +585,16 @@ void CompositorHost::update_backdrop(
             impl_->backdrop_visual.Brush(brush);
             impl_->last_theme = theme;
             impl_->last_dpi_scale = dpi_scale;
+        } catch (const winrt::hresult_error& e) {
+            impl_->last_hr = e.code();
+            return is_device_lost_hr(e.code()) ? RenderStatus::DeviceLost : RenderStatus::Failed;
         } catch (...) {
+            impl_->last_hr = E_FAIL;
+            return RenderStatus::Failed;
         }
     }
 
     if (geom_changed) {
-        impl_->last_bd_vis = visible;
-        impl_->last_bd_l = left_px;
-        impl_->last_bd_t = top_px;
-        impl_->last_bd_w = width_px;
-        impl_->last_bd_h = height_px;
-        impl_->last_bd_r = radius_px;
-
         try {
             impl_->backdrop_visual.IsVisible(visible);
             if (visible && width_px > 2.0f && height_px > 2.0f) {
@@ -544,20 +610,40 @@ void CompositorHost::update_backdrop(
                 impl_->backdrop_geom.Size({w, h});
                 impl_->backdrop_geom.CornerRadius({r, r});
             }
+            // Only commit geometry cache after WinRT setters succeed.
+            impl_->last_bd_vis = visible;
+            impl_->last_bd_l = left_px;
+            impl_->last_bd_t = top_px;
+            impl_->last_bd_w = width_px;
+            impl_->last_bd_h = height_px;
+            impl_->last_bd_r = radius_px;
+        } catch (const winrt::hresult_error& e) {
+            impl_->last_hr = e.code();
+            return is_device_lost_hr(e.code()) ? RenderStatus::DeviceLost : RenderStatus::Failed;
         } catch (...) {
+            impl_->last_hr = E_FAIL;
+            return RenderStatus::Failed;
         }
     }
+
+    return RenderStatus::Ok;
 }
 
-void CompositorHost::set_opacity(float opacity) {
-    if (!is_ready() || !impl_->root) return;
+RenderStatus CompositorHost::set_opacity(float opacity) {
+    if (!is_ready() || !impl_->root) return RenderStatus::DeviceLost;
     try {
         impl_->root.Opacity(std::clamp(opacity, 0.0f, 1.0f));
+        return RenderStatus::Ok;
+    } catch (const winrt::hresult_error& e) {
+        impl_->last_hr = e.code();
+        return is_device_lost_hr(e.code()) ? RenderStatus::DeviceLost : RenderStatus::Failed;
     } catch (...) {
+        impl_->last_hr = E_FAIL;
+        return RenderStatus::Failed;
     }
 }
 
-RenderStatus CompositorHost::render(const std::function<void(ID2D1DeviceContext*, float dpi_x, float dpi_y)>& draw_fn) {
+RenderStatus CompositorHost::render(const std::function<bool(ID2D1RenderTarget*, float dpi_x, float dpi_y)>& draw_fn) {
     if (!is_ready() || !impl_->drawing_surface || !draw_fn) return RenderStatus::DeviceLost;
 
     try {
@@ -566,11 +652,16 @@ RenderStatus CompositorHost::render(const std::function<void(ID2D1DeviceContext*
         POINT offset{};
         HRESULT hr = surface_interop->BeginDraw(nullptr, IID_PPV_ARGS(&dc), &offset);
         if (is_device_lost_hr(hr)) {
+            impl_->last_hr = hr;
             return RenderStatus::DeviceLost;
         }
         if (FAILED(hr) || !dc) {
+            impl_->last_hr = FAILED(hr) ? hr : E_FAIL;
             return RenderStatus::Failed;
         }
+
+        // Guarantee EndDraw even if draw_fn throws so ICompositionGraphicsDevice never wedges.
+        EndDrawGuard guard{surface_interop.get(), true};
 
         dc->SetDpi(impl_->dpi_x, impl_->dpi_y);
         dc->SetTransform(D2D1::Matrix3x2F::Translation(
@@ -578,16 +669,25 @@ RenderStatus CompositorHost::render(const std::function<void(ID2D1DeviceContext*
             static_cast<float>(offset.y) * 96.0f / impl_->dpi_y));
         dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-        draw_fn(dc.Get(), impl_->dpi_x, impl_->dpi_y);
+        const bool drew = draw_fn(dc.Get(), impl_->dpi_x, impl_->dpi_y);
 
+        guard.active = false;
         HRESULT end_hr = surface_interop->EndDraw();
         if (is_device_lost_hr(end_hr)) {
+            impl_->last_hr = end_hr;
             return RenderStatus::DeviceLost;
         }
-        return SUCCEEDED(end_hr) ? RenderStatus::Ok : RenderStatus::Failed;
+        impl_->last_hr = end_hr;
+        if (FAILED(end_hr) || !drew) {
+            if (SUCCEEDED(impl_->last_hr)) impl_->last_hr = E_FAIL;
+            return RenderStatus::Failed;
+        }
+        return RenderStatus::Ok;
     } catch (const winrt::hresult_error& e) {
+        impl_->last_hr = e.code();
         return is_device_lost_hr(e.code()) ? RenderStatus::DeviceLost : RenderStatus::Failed;
     } catch (...) {
+        impl_->last_hr = E_FAIL;
         return RenderStatus::Failed;
     }
 }

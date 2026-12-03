@@ -4,6 +4,7 @@
 #include <sddl.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -473,6 +474,11 @@ UserSettings UserSettings::load() {
 
         if (!r.consume(',')) break;
     }
+
+    s.cpu_warm_temp = std::clamp(s.cpu_warm_temp, 40.0f, 110.0f);
+    s.cpu_hot_temp = std::clamp(s.cpu_hot_temp, s.cpu_warm_temp + 1.0f, 120.0f);
+    s.gpu_warm_temp = std::clamp(s.gpu_warm_temp, 40.0f, 105.0f);
+    s.gpu_hot_temp = std::clamp(s.gpu_hot_temp, s.gpu_warm_temp + 1.0f, 115.0f);
 
     return s;
 }

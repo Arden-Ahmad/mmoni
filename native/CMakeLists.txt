@@ -18,6 +18,7 @@ set_property(SOURCE resources/MmoniBench.rc APPEND PROPERTY
 
 add_executable(Mmoni WIN32
     src/main.cpp
+    src/platform/diagnostics.cpp
     src/platform/settings.cpp
     src/platform/single_instance.cpp
     src/platform/startup_task.cpp
@@ -98,6 +99,7 @@ target_link_libraries(Mmoni PRIVATE
     wtsapi32
     powrprof
     taskschd
+    windowscodecs
     windowsapp
 )
 
@@ -137,6 +139,7 @@ target_link_libraries(MmoniDiag PRIVATE
 # Dev/benchmark GUI target (identical to Mmoni.exe, asInvoker manifest for non-elevated automated tests).
 add_executable(MmoniBench WIN32
     src/main.cpp
+    src/platform/diagnostics.cpp
     src/platform/settings.cpp
     src/platform/single_instance.cpp
     src/platform/startup_task.cpp
@@ -177,5 +180,5 @@ target_link_options(MmoniBench PRIVATE
     /MANIFEST:NO /SUBSYSTEM:WINDOWS $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO>
 )
 target_link_libraries(MmoniBench PRIVATE
-    user32 gdi32 shell32 advapi32 ole32 oleaut32 comctl32 shcore dwmapi dcomp d2d1 d3d11 dxgi dxguid dwrite pdh cfgmgr32 wtsapi32 powrprof taskschd windowsapp
+    user32 gdi32 shell32 advapi32 ole32 oleaut32 comctl32 shcore dwmapi dcomp d2d1 d3d11 dxgi dxguid dwrite pdh cfgmgr32 wtsapi32 powrprof taskschd windowscodecs windowsapp
 )
